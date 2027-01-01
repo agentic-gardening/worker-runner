@@ -1,0 +1,13 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["outcome", "title", "body", "summary", "reply", "lesson"],
+  "properties": {
+    "outcome": { "type": "string", "enum": ["changed", "no-change", "blocked"] },
+    "title": { "type": "string", "description": "Commit and pull request title, in the repository's commit style" },
+    "body": { "type": "string", "description": "Pull request description in Markdown: what, why, how it was checked" },
+    "summary": { "type": "string", "description": "One or two sentences on the result, or the reason for no-change or blocked" },
+    "reply": { "type": "string", "description": "Short answer to post on the pull request, empty if none is needed" },
+    "lesson": { "type": "string", "description": "One sentence useful for the next repositories, empty if none" }
+  }
+}

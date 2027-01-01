@@ -1,0 +1,42 @@
+# Sandbox policy for every run. Providers add their own egress: Vertex (claude only), and for plan runs
+# read-only GitHub (gh and git only).
+# ponytail: npm only, and postinstall downloads from other hosts (electron, playwright, ...) are blocked;
+# add hosts here when a target repository needs them.
+version: 1
+
+filesystem_policy:
+  include_workdir: true
+  read_only:
+    - /usr
+    - /lib
+    - /proc
+    - /dev/urandom
+    - /etc
+    - /var/log
+  read_write:
+    - /sandbox
+    - /tmp
+    - /dev/null
+
+landlock:
+  compatibility: best_effort
+
+# npm, pnpm and corepack run under node.
+network_policies:
+  packages:
+    name: packages
+    endpoints:
+      # scoped packages are fetched as @scope%2Fname: rest + allow_encoded_slash
+      - host: registry.npmjs.org
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+        allow_encoded_slash: true
+      - host: codeload.github.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+    binaries:
+      - { path: /usr/local/bin/node }

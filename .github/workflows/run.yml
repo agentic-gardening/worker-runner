@@ -1,0 +1,292 @@
+# One Claude run, dispatched by agentic-gardening/worker. Claude works in an OpenShell sandbox and reaches
+# Vertex AI through GCP Workload Identity Federation, as in review-processing/review.
+#
+# The result is an artifact: result.json, and change.patch when files changed. Nothing is pushed or commented
+# from here, and no write token for GitHub exists in this repository.
+#
+# Secrets: AGENTIC_GCP_WIF_PROVIDER, AGENTIC_GCP_PROJECT_ID. Variable: AGENTIC_GCP_REGION.
+# Restrict the WIF provider to this workflow:
+#   assertion.repository == 'agentic-gardening/worker-runner' && assertion.ref == 'refs/heads/main'
+#   && assertion.workflow_ref.startsWith('agentic-gardening/worker-runner/.github/workflows/run.yml@')
+name: run
+run-name: ${{ inputs.name }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      name:
+        description: Unique name, used by the worker to find this run
+        required: true
+      kind:
+        description: What to do
+        required: true
+        type: choice
+        options: [plan, implement, revise]
+      source:
+        description: Repository to clone, owner/name (not for plan)
+        default: ''
+      ref:
+        description: Branch to check out (not for plan)
+        default: ''
+      context:
+        description: JSON given to Claude as context.json
+        required: true
+
+permissions: {}
+
+env:
+  OPENSHELL_VERSION: '0.1.4'
+  # openshell_0.1.4-1_arm64.deb from openshell-checksums-sha256.txt of the v0.1.4 release
+  OPENSHELL_DEB_SHA256: 803939a059db6cc2a1ab38ff49e5c57e41b42549ac555130f13749d8ed6f46fb
+  # provider profiles at the v0.1.4 tag commit (pinned by sha, verified by hash)
+  OPENSHELL_PROFILES_URL: https://raw.githubusercontent.com/NVIDIA/OpenShell/5a7728c304b5528e954e9ae900cf21f84e1a12b1/providers
+  VERTEX_PROFILE_SHA256: 96c5006fcbf7d6ec8f83dc75fad35f6ae1213573db14543ab06b570ddc9edaeb
+  GITHUB_PROFILE_SHA256: dc48407b3ab3b5004f3673aa3a76feae438c67fbe95354453f24f2c7bdf319a9
+  # Built from review-processing/openshell-image (claude, node 24, pnpm, git, gh). arm runner.
+  SANDBOX_IMAGE: ghcr.io/review-processing/openshell-image:12c5a8e9c2c6bc079755451f2e0b3b1bdffe4286@sha256:b22d18ec742d872a83a2259888b5c5414a8438ebb5e64ff8423dc61b411dd34a
+  MODEL: claude-opus-5-6
+  MAX_TURNS: '150'
+  MAX_BUDGET_USD: '20'
+  TIMEOUT_SECS: '4500'
+
+jobs:
+  run:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 95
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      KIND: ${{ inputs.kind }}
+      SOURCE: ${{ inputs.source }}
+      REF: ${{ inputs.ref }}
+      # Mounted read-write into the sandbox at /sandbox/work
+      WORK: ${{ github.workspace }}/work
+      # Never mounted
+      PRISTINE: ${{ github.workspace }}/pristine
+      OUT: ${{ github.workspace }}/out
+      LOGS: ${{ github.workspace }}/logs
+    steps:
+      - name: Checkout prompts and scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: trusted
+          persist-credentials: false
+
+      - name: Prepare the work folder
+        env:
+          CONTEXT: ${{ inputs.context }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK" "$OUT" "$LOGS"
+          jq . <<< "$CONTEXT" > "$WORK/context.json"
+          if [[ "$KIND" != plan ]]; then
+            [[ "$SOURCE" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error::Bad source"; exit 1; }
+            git check-ref-format --branch "$REF" > /dev/null
+            git clone --single-branch --branch "$REF" "https://github.com/$SOURCE.git" "$PRISTINE"
+            git -C "$PRISTINE" rev-parse HEAD > "$OUT/base_sha"
+            cp -a "$PRISTINE" "$WORK/target"
+          fi
+
+      - name: Install OpenShell
+        run: |
+          set -euo pipefail
+          deb="openshell_${OPENSHELL_VERSION}-1_arm64.deb"
+          curl -fsSL -o "$RUNNER_TEMP/$deb" "https://github.com/NVIDIA/OpenShell/releases/download/v${OPENSHELL_VERSION}/$deb"
+          echo "$OPENSHELL_DEB_SHA256  $RUNNER_TEMP/$deb" | sha256sum -c -
+          sudo apt-get install -y "$RUNNER_TEMP/$deb"
+
+      # Bind mounts need driver config allowed and resource admission off (OpenShell docs: Podman Mounts).
+      - name: Start OpenShell gateway with the Podman driver
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.config/openshell
+          cat > ~/.config/openshell/gateway.toml <<'TOML'
+          [openshell]
+          version = 2
+
+          [openshell.gateway]
+          compute_driver = "podman"
+
+          [openshell.drivers.podman]
+          image_pull_policy = "if_not_present"
+          allow_driver_config = true
+          enable_bind_mounts = true
+
+          [openshell.drivers.podman.resource_admission]
+          enabled = false
+          TOML
+          # A lingering user manager provides XDG_RUNTIME_DIR and `systemctl --user`.
+          sudo loginctl enable-linger "$USER"
+          runtime_dir="/run/user/$(id -u)"
+          for _ in $(seq 30); do [[ -S "$runtime_dir/bus" ]] && break; sleep 1; done
+          export XDG_RUNTIME_DIR="$runtime_dir" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus"
+          {
+            echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"
+            echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS"
+          } >> "$GITHUB_ENV"
+          systemctl --user daemon-reload
+          systemctl --user enable --now podman.socket
+          systemctl --user enable --now openshell-gateway
+          # `gateway add --local` imports the mTLS bundle once the service has generated it.
+          added=false
+          for _ in $(seq 60); do
+            if [[ "$added" == false ]] && openshell gateway add https://127.0.0.1:17670 --local --name openshell; then
+              added=true
+            fi
+            if [[ "$added" == true ]] && openshell status 2>/dev/null | grep -q 'Version:'; then
+              openshell status
+              exit 0
+            fi
+            sleep 2
+          done
+          journalctl --user -u openshell-gateway --no-pager | tail -n 100 || true
+          exit 1
+
+      - name: Pull sandbox image
+        run: podman pull "$SANDBOX_IMAGE"
+
+      # The external_account file (workspace root, never mounted) is used by vertex-token.sh to mint fresh tokens.
+      - name: Authenticate to GCP via WIF
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ secrets.AGENTIC_GCP_WIF_PROVIDER }}
+          project_id: ${{ secrets.AGENTIC_GCP_PROJECT_ID }}
+
+      # Only the gateway holds the tokens. The sandbox gets placeholders, resolved on egress to the hosts of each
+      # profile and only for the binaries it names.
+      - name: Register providers
+        env:
+          VERTEX_PROJECT: ${{ secrets.AGENTIC_GCP_PROJECT_ID }}
+          VERTEX_REGION: ${{ vars.AGENTIC_GCP_REGION }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          fetch() {
+            curl -fsSL -o "$RUNNER_TEMP/$1.orig.yaml" "$OPENSHELL_PROFILES_URL/$1.yaml"
+            echo "$2  $RUNNER_TEMP/$1.orig.yaml" | sha256sum -c -
+          }
+          GOOGLE_VERTEX_AI_TOKEN=$(bash trusted/scripts/vertex-token.sh "$GOOGLE_APPLICATION_CREDENTIALS")
+          echo "::add-mask::$GOOGLE_VERTEX_AI_TOKEN"
+          export GOOGLE_VERTEX_AI_TOKEN
+          fetch google-vertex-ai "$VERTEX_PROFILE_SHA256"
+          # The token is refreshed by the Run step: drop the gateway refresh, use a stable placeholder.
+          yq '.display_name = "Google Vertex AI (worker)"
+              | .binaries = ["/usr/local/bin/claude"]
+              | (.credentials[] | select(.name == "gcloud_adc_token")) |= (del(.refresh) | .stable_placeholder = true)' \
+            "$RUNNER_TEMP/google-vertex-ai.orig.yaml" > "$RUNNER_TEMP/vertex.yaml"
+          openshell provider profile lint -f "$RUNNER_TEMP/vertex.yaml"
+          openshell provider profile import -f "$RUNNER_TEMP/vertex.yaml" --global
+          openshell provider create --name vertex --type google-vertex-ai --global-profile \
+            --credential GOOGLE_VERTEX_AI_TOKEN \
+            --config "VERTEX_AI_PROJECT_ID=$VERTEX_PROJECT" \
+            --config "VERTEX_AI_REGION=$VERTEX_REGION"
+          if [[ "$KIND" == plan ]]; then
+            fetch github "$GITHUB_PROFILE_SHA256"
+            openshell provider profile lint -f "$RUNNER_TEMP/github.orig.yaml"
+            openshell provider profile import -f "$RUNNER_TEMP/github.orig.yaml" --global
+            openshell provider create --name github --type github --global-profile --credential GITHUB_TOKEN
+          fi
+
+      - name: Create sandbox
+        id: sandbox
+        run: |
+          set -euo pipefail
+          # The sandbox user is uid 1000: give it the work folder (taken back after the run).
+          podman unshare chown -R 1000:1000 "$WORK"
+          providers=(--provider vertex)
+          if [[ "$KIND" == plan ]]; then providers+=(--provider github); fi
+          # OpenShell rejects sandbox names longer than 19 characters.
+          name="w-${GITHUB_RUN_ID}"
+          mounts=$(jq -cn --arg src "$WORK" \
+            '{podman: {mounts: [{type: "bind", source: $src, target: "/sandbox/work", read_only: false}]}}')
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          openshell sandbox create --name "$name" --from "$SANDBOX_IMAGE" \
+            --policy trusted/openshell/policy.yaml \
+            "${providers[@]}" --no-auto-providers --detach --no-tty \
+            --driver-config-json "$mounts"
+
+      - name: Run Claude
+        env:
+          SANDBOX: ${{ steps.sandbox.outputs.name }}
+        run: |
+          set -uo pipefail
+          set +e # keep going to record the exit code
+          schema=change
+          if [[ "$KIND" == plan ]]; then schema=plan; fi
+          # The stream is shaped by repository content: disable workflow commands with a token that never
+          # enters the sandbox.
+          stop_token=$(openssl rand -hex 16)
+          echo "::stop-commands::$stop_token"
+          # The federated Vertex token lives about 5 minutes: push a fresh one to the gateway every 3.
+          (
+            while sleep 180; do
+              if t=$(bash trusted/scripts/vertex-token.sh "$GOOGLE_APPLICATION_CREDENTIALS" 2>/dev/null) \
+                && GOOGLE_VERTEX_AI_TOKEN="$t" openshell provider update vertex --credential GOOGLE_VERTEX_AI_TOKEN --wait --timeout 60 >/dev/null 2>&1; then
+                echo "Vertex token refreshed"
+              else
+                echo "Vertex token refresh failed"
+              fi
+            done
+          ) &
+          refresher=$!
+          # shellcheck disable=SC2016 # the inner script expands inside the sandbox, not here
+          timeout --kill-after=30 "$((TIMEOUT_SECS + 60))" \
+            openshell sandbox exec -n "$SANDBOX" --timeout "$TIMEOUT_SECS" --no-tty \
+              --env CLAUDE_CODE_USE_VERTEX=1 \
+              --env CLAUDE_CODE_SKIP_VERTEX_AUTH=1 \
+              --env CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+              -- sh -c '
+                export ANTHROPIC_AUTH_TOKEN="${GOOGLE_VERTEX_AI_TOKEN:?Vertex provider token not injected}"
+                printf "[safe]\n\tdirectory = *\n" > /tmp/gitconfig
+                export GIT_CONFIG_GLOBAL=/tmp/gitconfig
+                cd /sandbox/work || exit 1
+                exec claude -p "Read context.json and do the job it describes." \
+                  --append-system-prompt "$1" --json-schema "$2" --model "$3" \
+                  --max-turns "$4" --max-budget-usd "$5" \
+                  --bare --setting-sources user --strict-mcp-config --no-session-persistence \
+                  --permission-mode dontAsk \
+                  --allowedTools "Bash,Read,Edit,Write,Glob,Grep" \
+                  --disallowedTools "WebFetch,WebSearch" \
+                  --output-format stream-json --verbose
+              ' sh \
+              "$(cat "trusted/prompts/$KIND.md")" \
+              "$(jq -c . "trusted/schemas/$schema.json")" \
+              "$MODEL" "$MAX_TURNS" "$MAX_BUDGET_USD" \
+            < /dev/null 2> "$LOGS/claude-stderr.txt" \
+            | tee "$LOGS/claude-output.jsonl" \
+            | jq -R -r --unbuffered -f trusted/scripts/stream.jq
+          code=${PIPESTATUS[0]}
+          kill "$refresher" 2>/dev/null
+          tail -n 20 "$LOGS/claude-stderr.txt"
+          echo "::$stop_token::"
+          echo "Claude exited with $code"
+
+      - name: Collect logs, delete sandbox
+        if: ${{ always() && steps.sandbox.outputs.name }}
+        env:
+          SANDBOX: ${{ steps.sandbox.outputs.name }}
+        run: |
+          openshell logs "$SANDBOX" -n 100000 > "$LOGS/sandbox.log" 2>&1 || true
+          journalctl --user -u openshell-gateway --no-pager > "$LOGS/gateway.log" 2>&1 || true
+          openshell sandbox delete "$SANDBOX" || true
+          podman unshare chown -R 0:0 "$WORK"
+
+      - name: Build the result
+        run: bash trusted/scripts/build-result.sh
+
+      - name: Upload result
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: result
+          path: |
+            ${{ env.OUT }}/result.json
+            ${{ env.OUT }}/change.patch
+
+      - name: Upload logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: logs
+          path: ${{ env.LOGS }}
+          if-no-files-found: ignore

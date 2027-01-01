@@ -1,0 +1,25 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["question", "summary", "approach", "repos", "skipped", "touches_workflows"],
+  "properties": {
+    "question": { "type": "string", "description": "Empty, or the one question that must be answered before planning" },
+    "summary": { "type": "string", "description": "What will be done, one or two sentences" },
+    "approach": { "type": "string", "description": "Steps applied in each repository, short Markdown list" },
+    "repos": {
+      "type": "array",
+      "description": "Repositories to change as owner/name, in rollout order, pilot first",
+      "items": { "type": "string" }
+    },
+    "skipped": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["repo", "reason"],
+        "properties": { "repo": { "type": "string" }, "reason": { "type": "string" } }
+      }
+    },
+    "touches_workflows": { "type": "boolean", "description": "The change edits files under .github/workflows" }
+  }
+}
